@@ -221,6 +221,9 @@ public class SearchFlow {
     List<Product> results = new ArrayList<>(byUrl.values());
     LOG.info("Search \"{}\" yielded {} products{}.",
         query, results.size(), hitMarker ? " (marker sections excluded)" : "");
+    // Capture the finished search page so the marker-section DOM can be inspected
+    // whenever the boundary filter misbehaves.
+    dumpDiagnostics("search-complete");
     return results;
   }
 
@@ -276,11 +279,33 @@ public class SearchFlow {
   /**
    * Reads the currently visible cards into {@code byUrl}, keyed by product URL.
    *
-   * <p>Cards that sit inside a trailing marker section ("Few items are out of stock" or
-   * "More to Explore") are skipped; those are not part of the matching-product list.
+   * <p>Cards that appear after the first trailing marker heading ("Few items are out of stock"
+   * or "More to Explore") in document order are skipped; those belong to the out-of-stock or
+   * "More to Explore" sections and are not part of the matching-product list.
+   *
+   * <p>The marker sections render late in the scroll, so an earlier harvest round may already
+   * have stored trailing cards. Once the cut set is known, stored entries that sit after the
+   * marker are evicted from {@code byUrl} as well.
    */
   private void harvest(Map<String, Product> byUrl, Locator cards) {
+    java.util.Set<String> afterMarker = urlsAfterFirstMarker();
+    if (!afterMarker.isEmpty()) {
+      int evicted = 0;
+      var keys = byUrl.keySet().iterator();
+      while (keys.hasNext()) {
+        if (afterMarker.contains(keys.next())) {
+          keys.remove();
+          evicted++;
+        }
+      }
+      if (evicted > 0) {
+        LOG.debug(
+            "Harvest: evicted {} previously stored card(s) that sit after the first marker heading.",
+            evicted);
+      }
+    }
     int count = cards.count();
+    int skipped = 0;
     for (int i = 0; i < count; i++) {
       Locator card = cards.nth(i);
       String url = card.getAttribute("href");
@@ -290,10 +315,14 @@ public class SearchFlow {
       if (byUrl.containsKey(url)) {
         continue;
       }
-      if (inMarkerSection(card)) {
+      if (afterMarker.contains(url)) {
+        skipped++;
         continue;
       }
       byUrl.put(url, readCard(card));
+    }
+    if (skipped > 0) {
+      LOG.debug("Harvest: skipped {} card(s) after the first marker heading.", skipped);
     }
   }
 
@@ -306,7 +335,7 @@ public class SearchFlow {
    */
   private Product readCard(Locator card) {
     String name = slotText(card, "ProductName");
-    String price = slotText(card, "EdlpPrice");
+    String price = currentPrice(card);
     String weight = slotText(card, "PackSize");
 
     String text = card.innerText();
@@ -326,6 +355,37 @@ public class SearchFlow {
   }
 
   /**
+   * Returns the current (discounted) price of a product card.
+   *
+   * <p>The {@code EdlpPrice} slot renders two spans for discounted items: the current price
+   * first, then the strikethrough original price (e.g. {@code ₹63} and {@code ₹79}). The
+   * obfuscated span class names are unreliable, so the first span is taken by position, which
+   * is always the current price. Items without a discount render a single span. Falls back to
+   * the first line of the slot text when no spans are present.
+   */
+  private static String currentPrice(Locator card) {
+    Locator slot = card.locator("[data-slot-id='EdlpPrice']");
+    if (slot.count() == 0) {
+      return null;
+    }
+    Locator first = slot.first();
+    Locator span = first.locator("span").first();
+    String text;
+    if (span.count() > 0) {
+      text = span.innerText();
+    } else {
+      String slotText = first.innerText();
+      if (slotText == null) {
+        return null;
+      }
+      // No spans: take the first line so a stray second value never leaks in.
+      int newline = slotText.indexOf('\n');
+      text = newline >= 0 ? slotText.substring(0, newline) : slotText;
+    }
+    return text == null || text.isBlank() ? null : text.trim();
+  }
+
+  /**
    * Pulls a numeric rating out of the card text.
    *
    * <p>Accepts optional trailing star glyphs (★, ⭐, *) so both "4.2★" and "4.2*" match.
@@ -340,38 +400,59 @@ public class SearchFlow {
   }
 
   /**
-   * True when the card's anchor sits after an out-of-stock or "More to Explore" heading, i.e.
-   * it belongs to one of the trailing sections rather than the matching-product list.
+   * Collects the hrefs of every product card that sits AFTER the first trailing marker heading
+   * ("Few items are out of stock" or "More to Explore") in document order.
    *
-   * <p>Those sections are siblings of the results list, so DOM-position walking is more
-   * robust than reading the visible text of the inner scroll container.
+   * <p>The marker sections are not nested inside the results list: the out-of-stock cards are
+   * siblings of their heading widget, and the "More to Explore" grid is the next sibling widget
+   * after its heading widget. Ancestor/sibling walking therefore cannot tell them apart, but a
+   * document-position comparison can: everything after the earliest marker in document order
+   * belongs to a trailing section and must be excluded.
+   *
+   * @return the set of card hrefs to skip; empty when no marker heading is present yet.
    */
-  private boolean inMarkerSection(Locator cardAnchor) {
+  private java.util.Set<String> urlsAfterFirstMarker() {
     try {
-      // The anchor is a child of the list item; walk up a couple of levels.
-      Locator ancestor = cardAnchor.locator("xpath=ancestor::*[self::li or self::div][1]");
-      if (ancestor.count() == 0) {
-        return false;
+      // The marker texts are compile-time constants without quotes, so inlining them is safe.
+      String script =
+          """
+          () => {
+            const markers = ['%s', '%s'];
+            // First marker text node in document order.
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let firstMarker = null;
+            while (walker.nextNode()) {
+              const t = walker.currentNode.textContent.trim();
+              if (markers.some((m) => t === m || t.startsWith(m))) {
+                firstMarker = walker.currentNode;
+                break;
+              }
+            }
+            if (!firstMarker) return null;
+            const hrefs = [];
+            for (const card of document.querySelectorAll("a[data-testid='product-card']")) {
+              // FOLLOWING bit set => the card comes after the marker.
+              if (firstMarker.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING) {
+                const href = card.getAttribute("href");
+                if (href) hrefs.push(href);
+              }
+            }
+            return hrefs;
+          }
+          """
+              .formatted(OUT_OF_STOCK_MARKER, MORE_TO_EXPLORE_MARKER);
+      Object result = page.evaluate(script);
+      if (result == null) {
+        LOG.debug("Marker cut: no marker heading in the DOM yet; keeping all cards.");
+        return java.util.Collections.emptySet();
       }
-      Locator prev = ancestor.first().locator("xpath=preceding-sibling::*[1]");
-      int hops = 0;
-      while (prev.count() > 0 && hops < 10) {
-        String txt = prev.first().innerText();
-        if (txt != null && (txt.contains(OUT_OF_STOCK_MARKER) || txt.contains(MORE_TO_EXPLORE_MARKER))) {
-          return true;
-        }
-        // Step further back and keep looking.
-        Locator further = prev.first().locator("xpath=preceding-sibling::*[1]");
-        if (further.count() == 0) {
-          break;
-        }
-        prev = further;
-        hops++;
-      }
-      return false;
+      @SuppressWarnings("unchecked")
+      List<String> after = (List<String>) result;
+      LOG.debug("Marker cut: {} card href(s) sit after the first marker heading.", after.size());
+      return new java.util.HashSet<>(after);
     } catch (Exception e) {
-      LOG.debug("Marker-section check failed for a card; treating it as a match.", e);
-      return false;
+      LOG.debug("Marker-position check failed; treating all cards as matches.", e);
+      return java.util.Collections.emptySet();
     }
   }
 

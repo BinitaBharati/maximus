@@ -31,6 +31,13 @@ public class LoginFlow {
      */
     private static final int GEOLOCATION_TIMEOUT_MS = 90_000;
 
+    /**
+     * Max time to poll for login/account header markers in {@link #checkLogin()}.
+     * The header hydrates after {@code waitForRealPage()} returns, so the check
+     * must poll rather than probe once.
+     */
+    private static final int LOGIN_CHECK_TIMEOUT_MS = 30_000;
+
     private final ZeptoAutomation app;
     private final Prompts prompts;
 
@@ -206,37 +213,32 @@ public class LoginFlow {
      * Checks whether the current page already shows an authenticated session.
      * The header login button ({@code button[aria-label="login"]}) is only
      * visible while logged out; an account/profile indicator means logged in.
+     *
+     * <p>The React header hydrates a few seconds after {@code waitForRealPage()}
+     * returns, so both marker sets are polled (500ms cadence) until one renders.
+     * Only a visible login button counts as "expired"; if neither marker shows
+     * up within the budget the state is indeterminate and the caller falls back
+     * to {@link #login()}, which probes the login button itself.
      */
     public Result checkLogin() {
         Page page = app.page();
-        try {
-            Locator loginButton = page.locator("button[aria-label=\"login\"]");
-            boolean loginVisible = false;
-            try {
-                loginVisible = loginButton.first()
-                        .isVisible(new Locator.IsVisibleOptions().setTimeout(5_000));
-            } catch (TimeoutError ignored) {
-                // Locator never appeared within timeout → treat as not visible.
+        Locator loginButton = page.locator("button[aria-label=\"login\"]");
+        Locator account = page.locator(
+                "[data-testid*=\"account\" i], [data-testid*=\"profile\" i], "
+                        + "button[aria-label*=\"account\" i], button[aria-label*=\"profile\" i], "
+                        + "[aria-label=\"profile\"]");
+        long deadline = System.currentTimeMillis() + LOGIN_CHECK_TIMEOUT_MS;
+        while (System.currentTimeMillis() < deadline) {
+            if (account.first().isVisible()) {
+                return new Result(true, "Session is authenticated (account marker found).");
             }
-            if (!loginVisible) {
-                // Also accept an explicit logged-in marker if present.
-                try {
-                    Locator account = page.locator(
-                            "[data-testid*=\"account\" i], [data-testid*=\"profile\" i], "
-                                    + "button[aria-label*=\"account\" i], button[aria-label*=\"profile\" i]")
-                            .first();
-                    if (account.isVisible()) {
-                        return new Result(true, "Session is authenticated (account marker found).");
-                    }
-                } catch (TimeoutError ignored) {
-                }
-                // Login button gone but no account marker either — be conservative.
-                return new Result(false, "Login button not visible but no account marker found.");
+            if (loginButton.first().isVisible()) {
+                return new Result(false, "Login button is visible — session is not authenticated.");
             }
-            return new Result(false, "Login button is visible — session is not authenticated.");
-        } catch (TimeoutError e) {
-            return new Result(false, "Could not determine login state: " + e.getMessage());
+            page.waitForTimeout(500);
         }
+        return new Result(false, "Neither login nor account marker appeared within "
+                + (LOGIN_CHECK_TIMEOUT_MS / 1000) + "s (header may still be hydrating).");
     }
 
     private Result verifyLogin(Page page) {

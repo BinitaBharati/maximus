@@ -36,6 +36,10 @@
     - products have a description, price, weight, and rating. 
     - weight is like 250g, 500g, 1 kg etc.
     - rating can be `4.2*`, `3.5*` etc.
+    - you will see two values for price. Sample html entries given below:
+        - `<span class="cx3iWL">₹79</span>` -> Ignore this, as it's not the current price.
+        - `<span class="cptQT7">₹63</span>` -> Consider this, as this is the current discounted price.
+  
 
 
 # Tech Stack
