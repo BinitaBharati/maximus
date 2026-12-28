@@ -14,7 +14,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * Lifecycle wrapper around a headless Chromium instance pointed at zepto.com.
+ * Lifecycle wrapper around a headless Chrome instance pointed at zepto.com.
+ *
+ * <p>Launches the system-installed Google Chrome (channel "chrome") so that
+ * navigator.geolocation returns the real device location; Playwright's
+ * bundled Chromium is not granted macOS Core Location access. See
+ * {@link #open(String)}.
  *
  * <p>Usage:
  * <pre>{@code
@@ -29,142 +34,290 @@ public final class ZeptoAutomation implements AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(ZeptoAutomation.class);
 
     /** Where the saved session (storage state) is kept between runs. */
-    private static final Path SESSION_DIR = Path.of(System.getProperty("user.home"), ".zepto-hook");
-    private static final Path SESSION_FILE = SESSION_DIR.resolve("storage-state.json");
-    private static final Path BROWSER_PROFILE = SESSION_DIR.resolve("browser-profile");
+    private static final Path SESSION_DIR
+            = Path.of(System.getProperty("user.home"), ".zepto-hook");
+    static final Path SESSION_FILE = SESSION_DIR.resolve("storage-state.json");
+    static final Path DIAGNOSTICS_DIR = SESSION_DIR.resolve("diagnostics");
+
+    /**
+     * When the JVM is started with -Ddebug=true the browser runs headful and slower so a
+     * human can watch what is happening.
+     */
+    public static final boolean DEBUG = Boolean.getBoolean("debug");
+
+    private static final String[] BROWSER_ARGS = {
+        "--disable-blink-features=AutomationControlled",
+        "--start-maximized",
+    };
+
+    private static final String USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
     private final Playwright playwright;
-    private final Browser browser;
+    private Browser browser;
+    private BrowserContext context;
     private Page page;
 
     public ZeptoAutomation() {
-        this.playwright = Playwright.create();
-        this.browser = playwright.chromium().launch(new BrowserType.LaunchOptions()
-                // Channel "chromium" uses the full browser binary in its new headless
-                // mode instead of the bare headless shell — harder for the AWS WAF
-                // challenge to fingerprint.
-                .setChannel("chromium")
-                .setHeadless(true)
-                .setArgs(List.of(
-                        // Reduce the chance the AWS WAF challenge flags the browser as automated.
-                        "--disable-blink-features=AutomationControlled",
-                        "--no-first-run",
-                        "--no-default-browser-check")));
+        playwright = Playwright.create();
     }
 
-    /** Opens a context with geolocation + saved session restored, then navigates to {@code url}. */
+    /**
+     * Launches the browser, applies stealth settings, and opens a new page.
+     *
+     * @param url the URL to navigate to after the browser is ready
+     */
     public void open(String url) {
-        Browser.NewContextOptions ctxOptions = new Browser.NewContextOptions()
-                .setGeolocation(12.9716, 77.5946) // Bengaluru — within zepto's delivery region.
-                .setPermissions(List.of("geolocation"))
+        // NOTE: channel "chrome" launches the SYSTEM-installed Google Chrome.
+        // Playwright's bundled Chromium is not granted macOS Core Location
+        // access, so navigator.geolocation times out ("Timeout expired") in
+        // both headless and headful mode. System Chrome resolves the real
+        // device location, which is what the Zepto "Use My Current Location"
+        // flow needs.
+        var launchOptions = new BrowserType.LaunchOptions()
+                .setChannel("chrome")
+                .setArgs(List.of(BROWSER_ARGS));
+
+        if (DEBUG) {
+            System.out.println("=".repeat(70));
+            System.out.println("DEBUG MODE: browser is running headful (visible window).");
+            System.out.println("=".repeat(70));
+            launchOptions.setHeadless(false);
+            launchOptions.setSlowMo(300);
+        } else {
+            launchOptions.setHeadless(true);
+        }
+
+        browser = playwright.chromium().launch(launchOptions);
+
+        // NOTE: No setGeolocation() override here on purpose. The browser reports the
+        // real device location, exactly like the Zepto website does when you click
+        // "Use My Current Location". We only grant the geolocation permission so no
+        // browser prompt appears.
+        var contextOptions = new Browser.NewContextOptions()
+                .setUserAgent(USER_AGENT)
+                .setIgnoreHTTPSErrors(true)
+                .setBypassCSP(true)
                 .setLocale("en-IN")
                 .setTimezoneId("Asia/Kolkata")
-                .setViewportSize(1440, 900)
-                .setUserAgent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                        + "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                .setPermissions(List.of("geolocation"));
+
+        // Restore a previously saved session if one exists. This MUST be set
+        // before newContext() or it has no effect.
         if (Files.exists(SESSION_FILE)) {
-            ctxOptions.setStorageStatePath(SESSION_FILE);
             LOG.info("Restoring saved session from {}", SESSION_FILE);
+            contextOptions.setStorageStatePath(SESSION_FILE);
         }
-        BrowserContext context = browser.newContext(ctxOptions);
-        // Hide the webdriver flag Playwright leaves on navigator — a common WAF tell.
+
+        context = browser.newContext(contextOptions);
+
+        // Hide webdriver flag before any page script executes.
         context.addInitScript(
                 "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });");
-        this.page = context.newPage();
-        this.page.navigate(url);
-        LOG.info("Opened {} — title: '{}', url: {}", url, this.page.title(), this.page.url());
+
+        page = context.newPage();
+        LOG.info("Navigating to {}", url);
+        page.navigate(url);
+        LOG.info("Page loaded: {}", page.title());
     }
 
-    /** Persists cookies/localStorage so the next run can skip login. */
+    /** Returns the active page. */
+    public Page page() {
+        return page;
+    }
+
+    /** Returns the active browser context. */
+    public BrowserContext context() {
+        return context;
+    }
+
+    /**
+     * Saves the current browser state (cookies + localStorage) so the next run can skip login.
+     */
     public void saveSession() {
         try {
             Files.createDirectories(SESSION_DIR);
-            page.context().storageState(new BrowserContext.StorageStateOptions().setPath(SESSION_FILE));
-            LOG.info("Saved session to {}", SESSION_FILE);
+            context.storageState(new BrowserContext.StorageStateOptions()
+                    .setPath(SESSION_FILE));
+            LOG.info("Session saved to {}", SESSION_FILE);
         } catch (Exception e) {
             LOG.warn("Could not save session: {}", e.getMessage());
         }
     }
 
-    /** True when a previously saved session exists (caller may skip login). */
+    /** Returns whether a saved session exists from a previous run. */
     public static boolean hasSavedSession() {
         return Files.exists(SESSION_FILE);
     }
 
-    public Page page() {
-        if (page == null) {
-            throw new IllegalStateException("No page open — call open(url) first.");
-        }
-        return page;
-    }
-
     /**
-     * Returns the first locator from {@code selectors} that matches a visible element.
-     * Defensive helper: zepto.com's DOM is minified and changes often, so callers
-     * should pass a list of candidate selectors rather than a single one.
+     * Detects the AWS WAF challenge / CAPTCHA interstitial page.
      *
-     * <p>Each candidate is tried individually — CSS and {@code text=}/{@code placeholder=}
-     * engine syntax cannot be mixed in one comma-separated Playwright selector, so we
-     * poll them one at a time until the overall timeout expires.
+     * @return {@code true} if the page looks like a WAF challenge page.
      */
-    public static Locator firstVisible(Page page, String... selectors) {
-        return firstVisible(page, 15_000, selectors);
+    public boolean checkWaf() {
+        String html;
+        try {
+            html = page.content();
+        } catch (Exception e) {
+            return false;
+        }
+        String title = safeTitle();
+        String url = page.url();
+        boolean marker = html.contains("window.awsWafCookieDomainList")
+                || html.contains("gokuProps")
+                || html.contains("challenge.js")
+                || title.toLowerCase().contains("verify you are human");
+        boolean looksReal = html.contains("zepto-logo") || html.contains("product-card");
+        return marker && !looksReal;
     }
 
     /**
-     * Same as {@link #firstVisible(Page, String...)} but with an explicit polling
-     * budget in milliseconds — useful when the AWS WAF challenge can delay the
-     * real page for a while.
+     * Returns the page title, or an empty string if unavailable.
      */
-    public static Locator firstVisible(Page page, long timeoutMs, String... selectors) {
+    public String safeTitle() {
+        try {
+            return page.title();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /**
+     * Sleeps for a random duration between the given bounds (milliseconds).
+     */
+    public static void sleep(int minMs, int maxMs) {
+        long ms = minMs + (long) (Math.random() * (maxMs - minMs));
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Waits until the page contains real Zepto content (not the WAF challenge).
+     *
+     * <p>Returns {@code true} when real content is detected, {@code false} after the timeout.
+     */
+    public boolean waitForRealPage(long timeoutMs) {
         long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {
-            for (String selector : selectors) {
+            if (checkWaf()) {
+                LOG.info("WAF challenge detected — waiting for it to resolve...");
+                System.out.println();
+                System.out.println("=".repeat(70));
+                System.out.println("  WAF CHALLENGE DETECTED — waiting for the challenge to resolve.");
+                System.out.println("  (This is expected; the AWS WAF JS challenge usually");
+                System.out.println("   completes on its own after a few seconds.)");
+                System.out.println("=".repeat(70));
+                System.out.println();
+                dumpDiagnostics("waf");
+            } else {
+                String html;
                 try {
-                    Locator locator = page.locator(selector).first();
-                    if (locator.isVisible()) {
-                        return locator;
-                    }
-                } catch (Exception ignored) {
-                    // Malformed or unsupported selector — skip to the next candidate.
+                    html = page.content();
+                } catch (Exception e) {
+                    sleep(1000, 2000);
+                    continue;
+                }
+                if (html.contains("zepto-logo") || html.contains("product-card")) {
+                    return true;
                 }
             }
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
+            sleep(2000, 3000);
         }
-        // Nothing became visible in time; hand back the first candidate so the
-        // caller's action fails with a meaningful error rather than a silent no-op.
-        return page.locator(selectors[0]).first();
+        return false;
     }
 
     /**
-     * Writes a full-page screenshot and the rendered HTML to
-     * {@code ~/.zepto-hook/diagnostics/} so failures can be diagnosed — e.g. to
-     * tell the AWS WAF challenge page apart from the real zepto.com DOM.
+     * Saves a screenshot and HTML snapshot of the current page for debugging,
+     * treating the dump as a failure indicator (logged at WARN level).
+     *
+     * @param label a short identifier for the dump (e.g. "waf", "search-failed")
      */
     public void dumpDiagnostics(String label) {
-        if (page == null) {
-            return;
-        }
+        dumpDiagnostics(label, true);
+    }
+
+    /**
+     * Saves a screenshot and HTML snapshot of the current page for debugging.
+     *
+     * @param label     a short identifier for the dump (e.g. "waf", "search-failed")
+     * @param isFailure true when the dump follows a failure (logged at WARN),
+     *                  false for informational success-path snapshots (logged at INFO)
+     */
+    public void dumpDiagnostics(String label, boolean isFailure) {
         try {
-            Path dir = SESSION_DIR.resolve("diagnostics");
-            Files.createDirectories(dir);
-            String stamp = java.time.LocalDateTime.now()
+            Files.createDirectories(DIAGNOSTICS_DIR);
+            String ts = java.time.LocalDateTime.now()
                     .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
-            Path shot = dir.resolve(label + "-" + stamp + ".png");
-            Path html = dir.resolve(label + "-" + stamp + ".html");
+            Path shot = DIAGNOSTICS_DIR.resolve(label + "-" + ts + ".png");
+            Path html = DIAGNOSTICS_DIR.resolve(label + "-" + ts + ".html");
             page.screenshot(new Page.ScreenshotOptions().setPath(shot).setFullPage(true));
             Files.writeString(html, page.content());
-            LOG.warn("Diagnostics for [{}]: {} and {}", label, shot, html);
+            if (isFailure) {
+                LOG.warn("Diagnostics saved: {} and {}", shot, html);
+            } else {
+                LOG.info("Diagnostics saved: {} and {}", shot, html);
+            }
+            System.out.println("  Diagnostics saved: " + shot + " and " + html);
         } catch (Exception e) {
-            LOG.warn("Could not write diagnostics for [{}]: {}", label, e.getMessage());
+            LOG.warn("Could not save diagnostics: {}", e.getMessage());
         }
     }
 
+    /**
+     * Finds the first visible element matching any of the given selectors.
+     *
+     * @param selectors CSS selectors to try in order
+     * @return the first matching visible locator, or {@code null} if none are visible
+     */
+    public Locator firstVisible(String... selectors) {
+        for (String selector : selectors) {
+            Locator locator = page.locator(selector);
+            if (locator.first().isVisible()) {
+                return locator.first();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns the first locator from {@code selectors} that is currently visible on
+     * {@code target}, or {@code null} if none is.
+     */
+    public static Locator firstVisible(Page target, String... selectors) {
+        for (String selector : selectors) {
+            Locator locator = target.locator(selector);
+            try {
+                if (locator.first().isVisible()) {
+                    return locator.first();
+                }
+            } catch (Exception ignored) {
+                // selector not on this page yet
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Waits up to {@code timeoutMs} for the first of {@code selectors} to become visible
+     * on {@code target}; returns {@code null} if none shows up in time.
+     */
+    public static Locator firstVisible(Page target, int timeoutMs, String... selectors) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            Locator hit = firstVisible(target, selectors);
+            if (hit != null) {
+                return hit;
+            }
+            target.waitForTimeout(200);
+        }
+        return null;
+    }
+
+    /** Closes the browser and Playwright instance. */
     @Override
     public void close() {
         if (browser != null) {
@@ -175,52 +328,93 @@ public final class ZeptoAutomation implements AutoCloseable {
         }
     }
 
+    /**
+     * Main entry point — launches a headless browser, navigates to Zepto, logs in if needed,
+     * sets the location, and searches for "mosur dal".
+     */
     public static void main(String[] args) {
-        final String baseUrl = "https://www.zepto.com/";
-        final String query = "mosur dal";
+        try (ZeptoAutomation app = new ZeptoAutomation()) {
+            app.open("https://www.zepto.com/");
+            Page page = app.page();
 
-        ZeptoAutomation app = new ZeptoAutomation();
-        int exitCode;
-        try {
-            app.open(baseUrl);
+            // --- Wait for the WAF challenge to resolve / real page to appear ---
+            System.out.println("Opening Zepto...");
+            if (!app.waitForRealPage(60_000)) {
+                System.err.println("Could not get past the WAF challenge after 60 seconds.");
+                app.dumpDiagnostics("waf-timeout");
+                System.exit(1);
+            }
+            System.out.println("Reached the real Zepto page.");
 
-            if (!ZeptoAutomation.hasSavedSession()) {
-                LoginFlow.Result login = new LoginFlow(app, new Prompts()).login();
-                if (!login.success) {
-                    System.err.println("LOGIN FAILED: " + login.reason);
-                    exitCode = 1;
-                    System.out.println("[]");
-                    return;
+            Prompts prompts = new Prompts();
+            LoginFlow loginFlow = new LoginFlow(app, prompts);
+
+            // --- Login ---
+            if (app.hasSavedSession()) {
+                System.out.println("Found saved session — verifying login status...");
+                page.reload();
+                app.waitForRealPage(30_000);
+                var result = loginFlow.checkLogin();
+                if (!result.success) {
+                    System.out.println("Saved session expired (" + result.reason + ") — logging in...");
+                    var loginResult = loginFlow.login();
+                    if (!loginResult.success) {
+                        System.err.println("Login failed: " + loginResult.reason);
+                        System.exit(1);
+                    }
+                    app.saveSession();
+                } else {
+                    System.out.println("Session is still valid.");
+                }
+            } else {
+                System.out.println("No saved session — logging in...");
+                var loginResult = loginFlow.login();
+                if (!loginResult.success) {
+                    System.err.println("Login failed: " + loginResult.reason);
+                    System.exit(1);
                 }
                 app.saveSession();
-            } else {
-                LOG.info("Saved session found — skipping login.");
+            }
+            System.out.println("Login verified.");
+
+            // --- Location ---
+            if (!loginFlow.setLocation()) {
+                // Prominent warning on stderr so it stands out in the console
+                // output without polluting the stdout JSON results.
+                System.err.println();
+                System.err.println("################################################################");
+                System.err.println("# WARNING: LOCATION COULD NOT BE ENABLED!                       ");
+                System.err.println("#                                                                ");
+                System.err.println("# The delivery location was not applied — search results and     ");
+                System.err.println("# prices may reflect a different/default area. See the logs and  ");
+                System.err.println("# the 'location-*' diagnostic dumps above for details.          ");
+                System.err.println("################################################################");
+                System.err.println();
             }
 
-            List<Product> products;
-            try {
-                products = new SearchFlow(app.page()).search(query);
-            } catch (Exception e) {
-                LOG.error("Search threw an exception", e);
-                products = List.of();
-            }
+            // --- Search ---
+            SearchFlow searchFlow = new SearchFlow(page);
+            List<Product> products = searchFlow.search("mosur dal");
+
             if (products.isEmpty()) {
-                app.dumpDiagnostics("search-failed");
-                System.err.println("SEARCH FAILED: could not complete search for '" + query + "'.");
-                exitCode = 1;
-                System.out.println("[]");
-                return;
+                System.err.println("Search returned no products.");
+                System.exit(1);
             }
+
+            // --- Output results as JSON ---
+            System.out.println("\n" + "=".repeat(70));
+            System.out.println("RESULTS: " + products.size() + " products found for \"mosur dal\"");
+            System.out.println("=".repeat(70));
 
             StringBuilder json = new StringBuilder("[\n");
             for (int i = 0; i < products.size(); i++) {
-                Map<String, Object> map = products.get(i).toJsonMap();
-                json.append("  {");
-                json.append("\"description\": ").append(jsonString(map.get("description"))).append(", ");
-                json.append("\"price\": ").append(jsonValue(map.get("price"))).append(", ");
-                json.append("\"weight\": ").append(jsonString(map.get("weight"))).append(", ");
-                json.append("\"rating\": ").append(jsonString(map.get("rating")));
-                json.append("}");
+                Product p = products.get(i);
+                json.append("  {\n");
+                json.append("    \"description\": \"").append(escape(p.getDescription())).append("\",\n");
+                json.append("    \"price\": \"").append(escape(p.getPrice())).append("\",\n");
+                json.append("    \"weight\": \"").append(escape(p.getWeight())).append("\",\n");
+                json.append("    \"rating\": \"").append(escape(p.getRating())).append("\"\n");
+                json.append("  }");
                 if (i < products.size() - 1) {
                     json.append(",");
                 }
@@ -228,51 +422,19 @@ public final class ZeptoAutomation implements AutoCloseable {
             }
             json.append("]");
             System.out.println(json);
-            exitCode = 0;
+
         } catch (Exception e) {
-            LOG.error("Unexpected failure", e);
-            app.dumpDiagnostics("unexpected");
-            System.err.println("ERROR: " + e.getMessage());
-            System.out.println("[]");
-            exitCode = 1;
-        } finally {
-            app.close();
+            System.err.println("Unexpected error: " + e.getMessage());
+            e.printStackTrace();
+            System.exit(1);
         }
-        System.exit(exitCode);
     }
 
-    private static String jsonString(Object value) {
-        if (value == null) {
-            return "null";
+    private static String escape(String s) {
+        if (s == null) {
+            return "";
         }
-        String s = value.toString();
-        StringBuilder out = new StringBuilder("\"");
-        for (char c : s.toCharArray()) {
-            switch (c) {
-                case '"' -> out.append("\\\"");
-                case '\\' -> out.append("\\\\");
-                case '\n' -> out.append("\\n");
-                case '\r' -> out.append("\\r");
-                case '\t' -> out.append("\\t");
-                default -> {
-                    if (c < 0x20) {
-                        out.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        out.append(c);
-                    }
-                }
-            }
-        }
-        return out.append("\"").toString();
-    }
-
-    private static String jsonValue(Object value) {
-        if (value == null) {
-            return "null";
-        }
-        if (value instanceof Number) {
-            return value.toString();
-        }
-        return jsonString(value);
+        return s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
     }
 }

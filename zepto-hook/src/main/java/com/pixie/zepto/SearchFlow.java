@@ -2,11 +2,10 @@ package com.pixie.zepto;
 
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
-import com.microsoft.playwright.options.WaitForSelectorState;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import java.util.Map;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -16,167 +15,420 @@ import org.apache.logging.log4j.Logger;
  * <p>The homepage header carries a search-bar icon ({@code a[data-testid="search-bar-icon"]}
  * with href {@code /search}) instead of an inline input. Clicking it opens the search page
  * whose input has the placeholder "Search for over 70,000 products". Product cards are
- * anchors with {@code data-testid="product-card"}; the name, price, pack size and rating
- * live in slot elements tagged with {@code data-slot-id}.
+ * anchors with {@code data-testid="product-card"}; the name, price and pack size live in
+ * slot elements tagged with {@code data-slot-id}. The list is virtualized and rendered
+ * inside an inner scroll container, so products are collected incrementally while that
+ * container scrolls, merged by product URL.
  */
-public final class SearchFlow {
+public class SearchFlow {
 
-    private static final Logger LOG = LogManager.getLogger(SearchFlow.class);
+  private static final Logger LOG = LogManager.getLogger(SearchFlow.class);
 
-    private static final String SEARCH_ICON = "a[data-testid=\"search-bar-icon\"]";
-    private static final String SEARCH_ICON_ALT = "a[aria-label=\"Search for products\"]";
-    private static final String SEARCH_INPUT_PRIMARY = "input[placeholder=\"Search for over 70,000 products\"]";
-    private static final String SEARCH_INPUT_ALT = "input[role=\"combobox\"]";
-    private static final String SEARCH_INPUT_FALLBACK = "input[type=\"text\"]";
-    private static final String PRODUCT_CARD = "a[data-testid=\"product-card\"]";
-    private static final String PRODUCT_NAME_SLOT = "[data-slot-id=\"ProductName\"]";
-    private static final String PRICE_SLOT = "[data-slot-id=\"EdlpPrice\"]";
-    private static final String PACK_SIZE_SLOT = "[data-slot-id=\"PackSize\"]";
-    private static final String RATING_SLOT = "[data-slot-id=\"RatingInformation\"]";
+  /** Placeholder of the search input on the search page. */
+  private static final String SEARCH_PLACEHOLDER = "Search for over 70,000 products";
 
-    /** "4.2" or "3.8" — a rating value with one decimal. */
-    private static final Pattern RATING_PATTERN = Pattern.compile("(\\d+(?:\\.\\d+)?)");
-    private static final Pattern RUPEE_PRICE = Pattern.compile("[₹Rs.]?\\s*([\\d,]+(?:\\.\\d+)?)");
+  /** Section headers that appear after the matching-products list. */
+  private static final String OUT_OF_STOCK_MARKER = "Few items are out of stock";
+  private static final String MORE_TO_EXPLORE_MARKER = "More to Explore";
 
-    private final Page page;
+  private final Page page;
 
-    public SearchFlow(Page page) {
-        this.page = page;
+  public SearchFlow(Page page) {
+    this.page = page;
+  }
+
+  /** True when the homepage already carries the search input (header variant). */
+  public boolean isSearchInputPresent() {
+    Locator input = page.locator("input[placeholder='" + SEARCH_PLACEHOLDER + "']");
+    return input.count() > 0 && input.first().isVisible();
+  }
+
+  /**
+   * Runs a "mosur dal" search and returns every matching product.
+   *
+   * <p>If the current page does not already carry the search input, the search icon in the
+   * header is clicked to open the dedicated search page first. The query is then typed into
+   * the combobox input and Enter is pressed.
+   */
+  public List<Product> search(String query) {
+    if (!isSearchInputPresent()) {
+      openSearchPage();
     }
+    typeQuery(query);
+    pressEnter();
 
-    /**
-     * Searches for {@code query} from the homepage: opens the search page via the header
-     * search-bar icon, types the query and presses Enter.
-     *
-     * @return the parsed product list; empty when nothing was found or parsing failed
-     */
-    public List<Product> search(String query) {
-        LOG.info("Opening search page via the header search bar");
-        openSearchPage();
+    return collectProducts(query);
+  }
 
-        Locator input = locateSearchInput();
-        LOG.info("Typing '{}' into the search input", query);
-        input.click();
-        input.fill(query);
-        input.press("Enter");
-
-        waitForResults();
-        List<Product> products = parseResults();
-        LOG.info("Parsed {} product(s) for '{}'", products.size(), query);
-        return products;
+  /** Clicks the header search icon and waits for the search page input. */
+  private void openSearchPage() {
+    dismissOverlays();
+    Locator searchIcon = page.locator("a[data-testid='search-bar-icon']");
+    try {
+      searchIcon.first().click(new Locator.ClickOptions().setTimeout(10_000));
+    } catch (com.microsoft.playwright.TimeoutError e) {
+      // A stray overlay may still intercept pointer events; a force click skips the
+      // actionability checks, and the anchor's href still drives the navigation.
+      LOG.warn("Click on the search icon was blocked; retrying with a force click.");
+      searchIcon.first()
+          .click(new Locator.ClickOptions().setTimeout(10_000).setForce(true));
     }
+    Locator input = page.locator("input[placeholder='" + SEARCH_PLACEHOLDER + "']");
+    try {
+      input.first().waitFor(new Locator.WaitForOptions().setTimeout(15_000));
+    } catch (com.microsoft.playwright.TimeoutError e) {
+      // The search page never appeared — most likely a stale popup (e.g. the location
+      // modal from a previous run) is covering the page. Dump the scene, strip every
+      // overlay, and retry the icon click once before giving up.
+      dumpDiagnostics("search-page-missing");
+      dismissOverlays();
+      searchIcon.first()
+          .click(new Locator.ClickOptions().setTimeout(10_000).setForce(true));
+      input.first().waitFor(new Locator.WaitForOptions().setTimeout(15_000));
+    }
+    LOG.info("Opened the search page.");
+  }
 
-    /** Clicks the header search-bar icon, falling back to the /search link or direct URL. */
-    private void openSearchPage() {
-        Locator icon = ZeptoAutomation.firstVisible(page, SEARCH_ICON, SEARCH_ICON_ALT);
-        if (icon != null) {
-            icon.click();
-            page.waitForURL("**/search**", new Page.WaitForURLOptions().setTimeout(15000));
-            return;
+  /**
+   * Saves a screenshot and HTML snapshot of the current page into the diagnostics
+   * directory for debugging, mirroring {@code ZeptoAutomation.dumpDiagnostics}.
+   */
+  private void dumpDiagnostics(String label) {
+    try {
+      java.nio.file.Files.createDirectories(ZeptoAutomation.DIAGNOSTICS_DIR);
+      String ts = java.time.LocalDateTime.now()
+          .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+      java.nio.file.Path shot = ZeptoAutomation.DIAGNOSTICS_DIR.resolve(label + "-" + ts + ".png");
+      java.nio.file.Path html = ZeptoAutomation.DIAGNOSTICS_DIR.resolve(label + "-" + ts + ".html");
+      page.screenshot(new Page.ScreenshotOptions().setPath(shot).setFullPage(true));
+      java.nio.file.Files.writeString(html, page.content());
+      LOG.warn("Diagnostics saved: {} and {}", shot, html);
+      System.out.println("  Diagnostics saved: " + shot + " and " + html);
+    } catch (Exception ex) {
+      LOG.warn("Could not save diagnostics: {}", ex.getMessage());
+    }
+  }
+
+  /**
+   * Dismisses any modal overlay that would intercept pointer events.
+   *
+   * <p>Zepto intermittently renders a modal shell ({@code div#zui-modal-undefined}) that
+   * covers the page. This method is defensive and idempotent: when no visible modal is
+   * present it does nothing. It tries Escape first, then a close button inside the modal,
+   * and finally removes the overlay from the DOM as a last resort.
+   */
+  private void dismissOverlays() {
+    try {
+      Locator modal = page.locator("#zui-modal-undefined, div[role='dialog']");
+      if (modal.count() == 0 || !modal.first().isVisible()) {
+        return; // No modal to close.
+      }
+      LOG.info("Dismissing a modal overlay that covers the page.");
+      page.keyboard().press("Escape");
+      ZeptoAutomation.sleep(200, 400);
+
+      if (modal.first().isVisible()) {
+        Locator close = modal.first().locator(
+            "button[aria-label*='close'], button[aria-label*='Close'], [data-testid*='close']");
+        if (close.count() > 0 && close.first().isVisible()) {
+          close.first().click(new Locator.ClickOptions().setTimeout(3_000));
         }
-        LOG.warn("Search-bar icon not clickable; navigating to /search directly");
-        page.navigate("https://www.zepto.com/search");
+      }
+      // Last resort: strip the modal shells from the DOM. The location popup
+      // (address-modal) is rendered inside #zui-modal-undefined, so both are removed.
+      page.evaluate("() => document.querySelectorAll('#zui-modal-undefined, "
+          + "[data-testid=\"address-modal\"]').forEach(el => el.remove())");
+    } catch (Exception e) {
+      LOG.debug("Overlay dismissal found nothing to close.", e);
+    }
+  }
+
+  /**
+   * Types the query into the search input.
+   *
+   * <p>Uses {@link Locator#fill(String)} after focusing the field, which clears any existing
+   * value and dispatches proper input events the React combobox listens to, leaving it in a
+   * state where pressing Enter submits the search.
+   */
+  private void typeQuery(String query) {
+    Locator input = page.locator("input[placeholder='" + SEARCH_PLACEHOLDER + "']").first();
+    input.click();
+    input.fill(query);
+    LOG.info("Typed \"{}\" into the search input.", query);
+  }
+
+  /** Presses Enter in the search input to submit the query. */
+  private void pressEnter() {
+    Locator input = page.locator("input[placeholder='" + SEARCH_PLACEHOLDER + "']").first();
+    input.press("Enter");
+    LOG.info("Pressed Enter to submit the search.");
+  }
+
+  /**
+   * Scrolls the virtualized list and merges the product cards seen along the way.
+   *
+   * <p>Zepto renders the results inside an inner scroll container (the window itself barely
+   * scrolls), so scrolling is delegated to the largest scrollable element. After each scroll
+   * step the visible cards are harvested and merged into a URL-keyed map; the loop ends when
+   * the container reports the bottom and no new cards appear for several consecutive rounds,
+   * when the "Few items are out of stock" marker section shows up, or when a safety cap is
+   * reached.
+   */
+  private List<Product> collectProducts(String query) {
+    Locator cards = page.locator("a[data-testid='product-card']");
+    // URL -> card, in first-seen order. Merging keeps duplicates from repeated harvests out.
+    Map<String, Product> byUrl = new LinkedHashMap<>();
+    int stableRounds = 0;
+    final int maxRounds = 200;
+    final int stableRoundsNeeded = 3;
+    boolean reachedBottom = false;
+    boolean hitMarker = false;
+
+    for (int round = 0; round < maxRounds; round++) {
+      // Scroll before harvesting so the first screenful is always included even when the
+      // container starts at the top.
+      reachedBottom = !humanScroll();
+      if (reachedBottom) {
+        settle();
+      }
+
+      int before = byUrl.size();
+      harvest(byUrl, cards);
+      int added = byUrl.size() - before;
+      LOG.debug("Round {}: +{} cards (total {}).", round, added, byUrl.size());
+
+      if (added == 0) {
+        stableRounds++;
+      } else {
+        stableRounds = 0;
+      }
+
+      // Only treat a marker section as "reached" when it is actually visible in the
+      // viewport. The trailing sections are rendered in the DOM from the start (below
+      // the fold), so checking mere presence would abort the loop after the first round.
+      if (!hitMarker && markerVisible()) {
+        hitMarker = true;
+        LOG.info("Reached the '{}' section; the matching-product list is complete.",
+            OUT_OF_STOCK_MARKER);
+        break;
+      }
+      if (reachedBottom && stableRounds >= stableRoundsNeeded) {
+        LOG.info("Reached the bottom of the list; no new cards for {} rounds.", stableRounds);
+        break;
+      }
     }
 
-    /** Finds the search input on the search page. */
-    private Locator locateSearchInput() {
-        Locator input = ZeptoAutomation.firstVisible(
-                page, SEARCH_INPUT_PRIMARY, SEARCH_INPUT_ALT, SEARCH_INPUT_FALLBACK);
-        if (input == null) {
-            throw new IllegalStateException("Could not find the search input on the search page");
-        }
-        return input;
-    }
+    List<Product> results = new ArrayList<>(byUrl.values());
+    LOG.info("Search \"{}\" yielded {} products{}.",
+        query, results.size(), hitMarker ? " (marker sections excluded)" : "");
+    return results;
+  }
 
-    /** Waits until at least one product card is present, or the empty state shows. */
-    private void waitForResults() {
-        Locator card = page.locator(PRODUCT_CARD).first();
-        try {
-            card.waitFor(new Locator.WaitForOptions()
-                    .setTimeout(30000)
-                    .setState(WaitForSelectorState.VISIBLE));
-            // Give lazy slots (rating, price) a moment to fill in.
-            page.waitForTimeout(2000);
-            return;
-        } catch (Exception e) {
-            LOG.warn("No product card appeared within the timeout: {}", e.getMessage());
-        }
-    }
-
-    /** Extracts every product card on the current page. */
-    private List<Product> parseResults() {
-        List<Locator> cards = page.locator(PRODUCT_CARD).all();
-        List<Product> products = new ArrayList<>();
-        for (Locator card : cards) {
-            try {
-                Product product = parseCard(card);
-                if (product != null) {
-                    products.add(product);
-                }
-            } catch (Exception e) {
-                LOG.debug("Skipping unreadable product card: {}", e.getMessage());
+  /**
+   * Scrolls the list's scroll container by roughly one viewport.
+   *
+   * @return {@code true} if the container moved (more content may follow), {@code false} if it
+   *     is already at the bottom.
+   */
+  private boolean humanScroll() {
+    String scrollStep = """
+        (() => {
+          // Find the largest scrollable element; on the search page this is the results
+          // list's inner container, not the window.
+          let best = null;
+          let bestArea = 0;
+          const candidates = [document.scrollingElement, document.documentElement,
+                              document.body, ...document.querySelectorAll('*')];
+          for (const el of candidates) {
+            if (!el) continue;
+            const overflowY = getComputedStyle(el).overflowY;
+            if (overflowY !== 'auto' && overflowY !== 'scroll') continue;
+            if (el.scrollHeight <= el.clientHeight + 1) continue;
+            const area = el.clientWidth * el.clientHeight;
+            if (area > bestArea) {
+              best = el;
+              bestArea = area;
             }
-        }
-        return products;
+          }
+          const target = best || document.scrollingElement;
+          const before = target.scrollTop;
+          target.scrollBy({ top: Math.max(200, Math.floor(target.clientHeight * 0.85)),
+                            behavior: 'auto' });
+          return target.scrollTop > before + 1;
+        })()
+        """;
+    Object moved = page.evaluate(scrollStep);
+    // Randomized pause so the scroll pattern is less robotic.
+    ZeptoAutomation.sleep(150, 450);
+    return Boolean.TRUE.equals(moved);
+  }
+
+  /** Waits until the page stops changing, with a short settle delay. */
+  private void settle() {
+    try {
+      page.waitForLoadState(com.microsoft.playwright.options.LoadState.NETWORKIDLE);
+    } catch (Exception ignored) {
+      // A busy network is not fatal; the harvest still reflects the current DOM.
     }
+    ZeptoAutomation.sleep(300, 700);
+  }
 
-    /** Reads one product card via its slot elements. */
-    private Product parseCard(Locator card) {
-        String description = slotText(card, PRODUCT_NAME_SLOT);
-        if (description == null || description.isBlank()) {
-            return null;
-        }
-
-        Product product = new Product();
-        product.setDescription(description.trim());
-        product.setPrice(cleanPrice(slotText(card, PRICE_SLOT)));
-        product.setWeight(normalizeWeight(slotText(card, PACK_SIZE_SLOT)));
-        product.setRating(normalizeRating(slotText(card, RATING_SLOT)));
-        return product;
+  /**
+   * Reads the currently visible cards into {@code byUrl}, keyed by product URL.
+   *
+   * <p>Cards that sit inside a trailing marker section ("Few items are out of stock" or
+   * "More to Explore") are skipped; those are not part of the matching-product list.
+   */
+  private void harvest(Map<String, Product> byUrl, Locator cards) {
+    int count = cards.count();
+    for (int i = 0; i < count; i++) {
+      Locator card = cards.nth(i);
+      String url = card.getAttribute("href");
+      if (url == null || url.isBlank()) {
+        continue;
+      }
+      if (byUrl.containsKey(url)) {
+        continue;
+      }
+      if (inMarkerSection(card)) {
+        continue;
+      }
+      byUrl.put(url, readCard(card));
     }
+  }
 
-    /** Text of the first slot element inside the card, or null. */
-    private String slotText(Locator card, String slotSelector) {
-        Locator slot = card.locator(slotSelector).first();
-        try {
-            if (slot.count() == 0) {
-                return null;
+  /**
+   * Extracts name, price, pack size (weight) and rating from a product card.
+   *
+   * <p>The name, price and pack size come from slot elements tagged with their {@code
+   * data-slot-id}. The rating is matched leniently from the card text (patterns like
+   * {@code 4.2★} or {@code 4.2}); cards without a rating simply carry {@code null}.
+   */
+  private Product readCard(Locator card) {
+    String name = slotText(card, "ProductName");
+    String price = slotText(card, "EdlpPrice");
+    String weight = slotText(card, "PackSize");
+
+    String text = card.innerText();
+    String rating = extractRating(text);
+
+    return new Product(name, price, weight, rating);
+  }
+
+  /** Returns the trimmed text of the slot with the given {@code data-slot-id}, or null. */
+  private static String slotText(Locator card, String slotId) {
+    Locator slot = card.locator("[data-slot-id='" + slotId + "']");
+    if (slot.count() == 0) {
+      return null;
+    }
+    String text = slot.first().innerText();
+    return text == null || text.isBlank() ? null : text.trim();
+  }
+
+  /**
+   * Pulls a numeric rating out of the card text.
+   *
+   * <p>Accepts optional trailing star glyphs (★, ⭐, *) so both "4.2★" and "4.2*" match.
+   */
+  private static String extractRating(String text) {
+    if (text == null) {
+      return null;
+    }
+    java.util.regex.Matcher m =
+        java.util.regex.Pattern.compile("(\\d\\.\\d)\\s*[*★⭐]").matcher(text);
+    return m.find() ? m.group(1) : null;
+  }
+
+  /**
+   * True when the card's anchor sits after an out-of-stock or "More to Explore" heading, i.e.
+   * it belongs to one of the trailing sections rather than the matching-product list.
+   *
+   * <p>Those sections are siblings of the results list, so DOM-position walking is more
+   * robust than reading the visible text of the inner scroll container.
+   */
+  private boolean inMarkerSection(Locator cardAnchor) {
+    try {
+      // The anchor is a child of the list item; walk up a couple of levels.
+      Locator ancestor = cardAnchor.locator("xpath=ancestor::*[self::li or self::div][1]");
+      if (ancestor.count() == 0) {
+        return false;
+      }
+      Locator prev = ancestor.first().locator("xpath=preceding-sibling::*[1]");
+      int hops = 0;
+      while (prev.count() > 0 && hops < 10) {
+        String txt = prev.first().innerText();
+        if (txt != null && (txt.contains(OUT_OF_STOCK_MARKER) || txt.contains(MORE_TO_EXPLORE_MARKER))) {
+          return true;
+        }
+        // Step further back and keep looking.
+        Locator further = prev.first().locator("xpath=preceding-sibling::*[1]");
+        if (further.count() == 0) {
+          break;
+        }
+        prev = further;
+        hops++;
+      }
+      return false;
+    } catch (Exception e) {
+      LOG.debug("Marker-section check failed for a card; treating it as a match.", e);
+      return false;
+    }
+  }
+
+  /**
+   * True when a trailing marker section is inside the scroll container's visible region.
+   *
+   * <p>Playwright's {@code isVisible()} is not enough here: the marker sections are rendered
+   * in the DOM from the start, below the fold of the inner scroll container, and still count
+   * as "visible" to Playwright. This check compares the marker's bounding rect against the
+   * visible rect of the largest scrollable element (the results list), so it only reports
+   * true once the user has actually scrolled down to the end of the matching list.
+   */
+  private boolean markerVisible() {
+    String check = """
+        (() => {
+          const markers = ['Few items are out of stock', 'More to Explore'];
+          // Visible region = largest scrollable element's rect, else the window viewport.
+          let region = null;
+          let bestArea = 0;
+          const candidates = [document.scrollingElement, document.documentElement,
+                              document.body, ...document.querySelectorAll('*')];
+          for (const el of candidates) {
+            if (!el) continue;
+            const overflowY = getComputedStyle(el).overflowY;
+            if (overflowY !== 'auto' && overflowY !== 'scroll') continue;
+            if (el.scrollHeight <= el.clientHeight + 1) continue;
+            const area = el.clientWidth * el.clientHeight;
+            if (area > bestArea) {
+              region = el.getBoundingClientRect();
+              bestArea = area;
             }
-            return slot.innerText();
-        } catch (Exception e) {
-            return null;
-        }
+          }
+          if (!region) {
+            region = { top: 0, bottom: window.innerHeight };
+          }
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const t = (node.textContent || '').trim();
+            if (!markers.some(m => t.includes(m))) continue;
+            const parent = node.parentElement;
+            if (!parent) continue;
+            const rect = parent.getBoundingClientRect();
+            if (rect.width === 0 && rect.height === 0) continue;
+            // Intersect with the visible region?
+            if (rect.top < region.bottom && rect.bottom > region.top) {
+              return true;
+            }
+          }
+          return false;
+        })()
+        """;
+    try {
+      return Boolean.TRUE.equals(page.evaluate(check));
+    } catch (Exception e) {
+      LOG.debug("Marker visibility check failed; continuing the scroll loop.", e);
+      return false;
     }
-
-    /** "₹33" -> "33", "Rs. 1,250.50" -> "1250.50". Null stays null. */
-    private String cleanPrice(String raw) {
-        if (raw == null) {
-            return null;
-        }
-        Matcher m = RUPEE_PRICE.matcher(raw.replace(",", ""));
-        return m.find() ? m.group(1) : raw.trim();
-    }
-
-    /** "500 g" stays, "1 kg" stays; trims and collapses whitespace. Null stays null. */
-    private String normalizeWeight(String raw) {
-        if (raw == null) {
-            return null;
-        }
-        return raw.trim().replaceAll("\\s+", " ");
-    }
-
-    /**
-     * The rating slot renders as "5(3.2k)" (value then count) or may include "Avg Rating".
-     * Extracts the first decimal number and appends an asterisk: "4.2*".
-     */
-    private String normalizeRating(String raw) {
-        if (raw == null) {
-            return null;
-        }
-        Matcher m = RATING_PATTERN.matcher(raw);
-        if (m.find()) {
-            return m.group(1) + "*";
-        }
-        return raw.trim();
-    }
+  }
 }

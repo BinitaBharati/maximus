@@ -1,6 +1,11 @@
 # Objective
-- You are the headless chrome browser to the web page at http://www.zepto.com/
-- You must enable location services on the headless chrome browser.
+- You are the headless chrome browser to the web page at http://www.zepto.com/.
+- You must do everything to pretend to be a human browsing the website.
+- If WAF is presented to ypu in any form, you must pass it.
+- Also, print on the console about any WAF you are presented with, so that, I can help you to understand how to pass through.
+- You must enable location services on the headless Chrome browser.
+- Configure the headless browser to use the same geographical location as my regular (headed) Chrome browser, including latitude, longitude and timezone. 
+- Grant the website permission to access the browser's geolocation.
 - You must login to the web application at this site.
 - To login, find the element:
     - `<button aria-label="login" type="button">....</button>`
@@ -15,10 +20,19 @@
       - You should be successfully logged into zepto if provided OTP is correct.
       - Once successfully logged in, retain the authenticated browser session for further calls.
       - Inform the user about the status of login. ie if login succeeded or failed. If failed, try to give reason for failure.
-- Once login is successful, look for the search element identified by:
+- Once login is successful, check if location is set within Zepto.
+    - If "Select Location" drop down is visible, click it.
+    - "Your Location" pop up appears.
+    - In the popup, under "Use My Current Location", click Enable. Enable button is given by `<button class="cpG2SV cVzWKq cimLEg">Enable</button>`
+    - You may get a browser popup asking permission about allowing zepto.com to know the user's location.
+    - Select "Allow while visiting the site".
+- look for the search element identified by:
     - <input class="flex-1 outline-none" autofocus="" aria-autocomplete="both" aria-expanded="false" autocomplete="off" id="_R_dav5ubsnnl3etb_--input" placeholder="Search for over 70,000 products" role="combobox" spellcheck="false" type="text" value="">
     - type "mosur dal" in the search field and return the results.
     - the results should be an array of matching products.
+    - all the matching products shown in the page should be returned in the result.
+    - vertical scroll bar appears on the page in headful mode. To see entire product list, I use the scroll bars. Do something similar in headless mode.
+    - right after the end of the matching product list, you may have a "Few items are out of stock" section and a "More to Explore" section.
     - products have a description, price, weight, and rating. 
     - weight is like 250g, 500g, 1 kg etc.
     - rating can be `4.2*`, `3.5*` etc.

@@ -24,6 +24,13 @@ public class LoginFlow {
 
     private static final Logger LOG = LogManager.getLogger(LoginFlow.class);
 
+    /**
+     * Max time to wait for real device geolocation to resolve after clicking
+     * "Use My Current Location". macOS Core Location cold start has been
+     * measured at ~31s, so the budget is generous.
+     */
+    private static final int GEOLOCATION_TIMEOUT_MS = 90_000;
+
     private final ZeptoAutomation app;
     private final Prompts prompts;
 
@@ -195,6 +202,43 @@ public class LoginFlow {
         LOG.warn("No dedicated OTP input found; typed OTP into the focused element.");
     }
 
+    /**
+     * Checks whether the current page already shows an authenticated session.
+     * The header login button ({@code button[aria-label="login"]}) is only
+     * visible while logged out; an account/profile indicator means logged in.
+     */
+    public Result checkLogin() {
+        Page page = app.page();
+        try {
+            Locator loginButton = page.locator("button[aria-label=\"login\"]");
+            boolean loginVisible = false;
+            try {
+                loginVisible = loginButton.first()
+                        .isVisible(new Locator.IsVisibleOptions().setTimeout(5_000));
+            } catch (TimeoutError ignored) {
+                // Locator never appeared within timeout → treat as not visible.
+            }
+            if (!loginVisible) {
+                // Also accept an explicit logged-in marker if present.
+                try {
+                    Locator account = page.locator(
+                            "[data-testid*=\"account\" i], [data-testid*=\"profile\" i], "
+                                    + "button[aria-label*=\"account\" i], button[aria-label*=\"profile\" i]")
+                            .first();
+                    if (account.isVisible()) {
+                        return new Result(true, "Session is authenticated (account marker found).");
+                    }
+                } catch (TimeoutError ignored) {
+                }
+                // Login button gone but no account marker either — be conservative.
+                return new Result(false, "Login button not visible but no account marker found.");
+            }
+            return new Result(false, "Login button is visible — session is not authenticated.");
+        } catch (TimeoutError e) {
+            return new Result(false, "Could not determine login state: " + e.getMessage());
+        }
+    }
+
     private Result verifyLogin(Page page) {
         try {
             // A logged-in session usually shows an account menu or hides the login button.
@@ -219,6 +263,183 @@ public class LoginFlow {
             return new Result(false,
                     "Login could not be confirmed (phone screen still visible after OTP).");
         }
+    }
+
+    /**
+     * Sets the delivery location inside zepto after login:
+     * <ol>
+     *   <li>Clicks the header location button ("Select Location").</li>
+     *   <li>In the "Your Location" popup, clicks the "Use My Current Location"
+     *       row. There is no separate "Enable" button on the live page: the row
+     *       itself (icon + text) is the click target.</li>
+     *   <li>Geolocation permission ("Allow while visiting the site") is already
+     *       granted at the browser-context level in {@link ZeptoAutomation#open},
+     *       so no browser prompt should appear; we dismiss one defensively if it
+     *       does.</li>
+     *   <li>After the click, polls the header location until it shows a real
+     *       address (up to {@value #GEOLOCATION_TIMEOUT_MS} ms) instead of using
+     *       a fixed sleep, because the browser geolocation lookup plus
+     *       reverse-geocode can take tens of seconds on a cold start.</li>
+     * </ol>
+     *
+     * @return {@code true} if the header location updated to a real address,
+     *         {@code false} if the location could not be applied.
+     */
+    public boolean setLocation() {
+        Page page = app.page();
+        try {
+            // 1. Open the location picker via the header button. Once a location
+            //    is set the button shows the address (e.g. "Shantala Nagar")
+            //    instead of "Select Location", so target the button element
+            //    itself rather than its text.
+            Locator locationButton = ZeptoAutomation.firstVisible(
+                    page,
+                    10_000,
+                    "[data-testid=\"user-address\"]",
+                    ".VqOIQW_location-eta__button",
+                    "header button[aria-haspopup=\"dialog\"]",
+                    "button:has-text(\"Select Location\")");
+            if (locationButton != null) {
+                LOG.info("Clicked header location button (text: '{}').",
+                        locationButton.innerText().replace('\n', ' ').trim());
+                locationButton.click();
+            } else {
+                LOG.warn("No visible location control found in header.");
+                app.dumpDiagnostics("location-no-button");
+                return false;
+            }
+
+            // 2. Wait for the "Your Location" popup, then click the
+            //    "Use My Current Location" row itself. There is no separate
+            //    "Enable" button: the whole row (icon + text) is the click
+            //    target that triggers the browser geolocation request.
+            Locator popup = ZeptoAutomation.firstVisible(
+                    page,
+                    15_000,
+                    "[data-testid=\"current-location-section\"]",
+                    "[data-testid=\"address-modal\"]",
+                    "text=Use My Current Location");
+            if (popup == null) {
+                LOG.warn("'Your Location' popup did not open after clicking the header button.");
+                app.dumpDiagnostics("location-no-popup");
+                return false;
+            }
+            Locator row = ZeptoAutomation.firstVisible(
+                    page,
+                    5_000,
+                    "[data-testid=\"current-location-section\"]",
+                    "[data-testid=\"current-location-section\"] .cGWaaV",
+                    "text=Use My Current Location");
+            if (row == null) {
+                LOG.warn("'Use My Current Location' row not found inside the popup.");
+                app.dumpDiagnostics("location-no-row");
+                return false;
+            }
+            row.click();
+            LOG.info("Clicked the 'Use My Current Location' row; waiting for geolocation "
+                    + "to resolve (permission is pre-granted at the context level).");
+            // A fixed sleep is not enough: the browser geolocation lookup plus
+            // Zepto's reverse-geocode can take tens of seconds (macOS Core
+            // Location cold start measured ~31s). Poll the header instead and
+            // proceed as soon as it shows a real address.
+            String resolved = waitForLocationInHeader(page, GEOLOCATION_TIMEOUT_MS);
+            if (resolved != null) {
+                LOG.info("Geolocation resolved; header now shows '{}'.", resolved);
+            } else {
+                LOG.warn("Header location did not update within {}s; geolocation may not "
+                        + "have resolved.", GEOLOCATION_TIMEOUT_MS / 1000);
+            }
+
+            // 3. If the popup is still open, click a confirmation control if one
+            //    appears; otherwise close it so it cannot block the next step.
+            Locator modal = page.locator("[data-testid=\"address-modal\"][aria-modal=\"true\"]");
+            if (modal.count() > 0 && modal.first().isVisible()) {
+                Locator confirm = ZeptoAutomation.firstVisible(
+                        page,
+                        3_000,
+                        "[data-testid=\"address-modal\"] button:has-text(\"Confirm\")",
+                        "[data-testid=\"address-modal\"] button:has-text(\"Use this location\")",
+                        "[data-testid=\"address-modal\"] button:has-text(\"Save\")",
+                        "[data-testid=\"address-modal\"] button:has-text(\"Done\")");
+                if (confirm != null) {
+                    confirm.click();
+                    LOG.info("Clicked the location confirmation button.");
+                    page.waitForTimeout(2_000);
+                } else {
+                    LOG.info("Location popup still open with no confirm button; closing it.");
+                    page.keyboard().press("Escape");
+                    page.waitForTimeout(500);
+                    if (modal.first().isVisible()) {
+                        page.evaluate("() => document.querySelectorAll("
+                                + "'[data-testid=\"address-modal\"]').forEach(el => el.remove())");
+                    }
+                }
+            }
+
+            // 4. Report the location shown in the header after the update.
+            page.waitForTimeout(1_000);
+            Locator header = ZeptoAutomation.firstVisible(
+                    page, 5_000, "[data-testid=\"user-address\"]", "button:has-text(\"Select Location\")");
+            if (header != null) {
+                String text = header.innerText().replace('\n', ' ').trim();
+                LOG.info("Header now shows location: '{}'.", text);
+                if (text.equalsIgnoreCase("Select Location") || text.contains("Fetching")) {
+                    LOG.warn("Header does not show a resolved address ('{}'); the location "
+                            + "may not have been applied. Browser geolocation might have "
+                            + "been denied.", text);
+                    app.dumpDiagnostics("location-not-applied");
+                    return false;
+                }
+            }
+
+            // Success-path snapshot for reference; logged at INFO, not WARN.
+            app.dumpDiagnostics("location", false);
+            System.out.println("Location flow complete.");
+            return true;
+        } catch (TimeoutError e) {
+            LOG.warn("Location flow timed out: {}", e.getMessage());
+            app.dumpDiagnostics("location-timeout");
+            return false;
+        } catch (Exception e) {
+            LOG.warn("Location flow issue: {}", e.getMessage());
+            app.dumpDiagnostics("location-error");
+            return false;
+        }
+    }
+
+    /**
+     * Polls the header location control until it shows a real address (anything
+     * other than the "Select Location" placeholder and the transient
+     * "Fetching..." state shown while the reverse-geocode is still running).
+     * Returns the header text as soon as it updates; a fixed sleep cannot work
+     * because the browser geolocation lookup plus reverse-geocode can take tens
+     * of seconds on a cold Core Location start.
+     *
+     * @param page      the page whose header shows the location
+     * @param timeoutMs maximum time to keep polling, in milliseconds
+     * @return the header location text once it changed, or {@code null} if it
+     *         never changed within the timeout
+     */
+    private String waitForLocationInHeader(Page page, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                Locator header = page.locator("[data-testid=\"user-address\"]").first();
+                if (header.isVisible()) {
+                    String text = header.innerText().replace('\n', ' ').trim();
+                    if (!text.isEmpty()
+                            && !text.contains("Select Location")
+                            && !text.contains("Fetching")
+                            && !text.contains("Loading")) {
+                        return text;
+                    }
+                }
+            } catch (Exception ignored) {
+                // Page may be mid-render or navigating; keep polling.
+            }
+            page.waitForTimeout(500);
+        }
+        return null;
     }
 
     /** Short description of where the browser currently is, for failure reports. */
