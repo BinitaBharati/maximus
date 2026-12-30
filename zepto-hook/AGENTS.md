@@ -28,7 +28,8 @@
     - Select "Allow while visiting the site".
 - look for the search element identified by:
     - <input class="flex-1 outline-none" autofocus="" aria-autocomplete="both" aria-expanded="false" autocomplete="off" id="_R_dav5ubsnnl3etb_--input" placeholder="Search for over 70,000 products" role="combobox" spellcheck="false" type="text" value="">
-    - type "mosur dal" in the search field and return the results.
+    - expect the search query text from the user. 
+    - once user sends the search query text, copy that input text in the search field and return the results.
     - the results should be an array of matching products.
     - all the matching products shown in the page should be returned in the result.
     - vertical scroll bar appears on the page in headful mode. To see entire product list, I use the scroll bars. Do something similar in headless mode.

@@ -44,7 +44,7 @@ public class SearchFlow {
   }
 
   /**
-   * Runs a "mosur dal" search and returns every matching product.
+   * Runs a search for the given query and returns every matching product.
    *
    * <p>If the current page does not already carry the search input, the search icon in the
    * header is clicked to open the dedicated search page first. The query is then typed into

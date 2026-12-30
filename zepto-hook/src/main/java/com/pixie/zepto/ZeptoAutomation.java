@@ -330,7 +330,7 @@ public final class ZeptoAutomation implements AutoCloseable {
 
     /**
      * Main entry point — launches a headless browser, navigates to Zepto, logs in if needed,
-     * sets the location, and searches for "mosur dal".
+     * sets the location, asks the user for a search query, and searches for it.
      */
     public static void main(String[] args) {
         try (ZeptoAutomation app = new ZeptoAutomation()) {
@@ -393,8 +393,10 @@ public final class ZeptoAutomation implements AutoCloseable {
             }
 
             // --- Search ---
+            String query = prompts.readSearchQuery();
+            System.out.println("Searching for \"" + query + "\"...");
             SearchFlow searchFlow = new SearchFlow(page);
-            List<Product> products = searchFlow.search("mosur dal");
+            List<Product> products = searchFlow.search(query);
 
             if (products.isEmpty()) {
                 System.err.println("Search returned no products.");
@@ -403,7 +405,7 @@ public final class ZeptoAutomation implements AutoCloseable {
 
             // --- Output results as JSON ---
             System.out.println("\n" + "=".repeat(70));
-            System.out.println("RESULTS: " + products.size() + " products found for \"mosur dal\"");
+            System.out.println("RESULTS: " + products.size() + " products found for \"" + query + "\"");
             System.out.println("=".repeat(70));
 
             StringBuilder json = new StringBuilder("[\n");

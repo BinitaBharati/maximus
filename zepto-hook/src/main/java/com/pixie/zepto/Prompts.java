@@ -57,6 +57,25 @@ public final class Prompts {
         }
     }
 
+    /**
+     * Prompts the user for the product search query text.
+     */
+    public String readSearchQuery() throws IOException {
+        while (true) {
+            System.out.print("Enter the search query (e.g. mosur dal): ");
+            System.out.flush();
+            String line = reader.readLine();
+            if (line == null) {
+                throw new IOException("stdin closed while reading search query");
+            }
+            String query = line.trim();
+            if (!query.isEmpty()) {
+                return query;
+            }
+            System.out.println("  -> Please enter a non-empty search query.");
+        }
+    }
+
     /** Waits for the user to confirm something (e.g. OTP sent). */
     public void waitForEnter(String message) throws IOException {
         System.out.print(message);
