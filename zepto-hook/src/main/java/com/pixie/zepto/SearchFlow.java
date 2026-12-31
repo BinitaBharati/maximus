@@ -331,17 +331,17 @@ public class SearchFlow {
    *
    * <p>The url is the {@code href} of the {@code data-testid="product-card"} anchor (e.g.
    * "/pn/mysore-sandal-bathing-soap/pvid/..."), passed in from the harvest loop. The name,
-   * price and pack size come from slot elements tagged with their {@code data-slot-id}. The
-   * rating is matched leniently from the card text (patterns like {@code 4.2★} or {@code 4.2});
-   * cards without a rating simply carry {@code null}.
+   * price, pack size and rating come from slot elements tagged with their {@code data-slot-id}.
+   * The rating slot renders an SVG star (no text) followed by the numeric rating and the rating
+   * count in parentheses (e.g. {@code 4.5(320)}); cards without a rating simply carry
+   * {@code null}.
    */
   private Product readCard(Locator card, String url) {
     String name = slotText(card, "ProductName");
     String price = currentPrice(card);
     String weight = slotText(card, "PackSize");
 
-    String text = card.innerText();
-    String rating = extractRating(text);
+    String rating = extractRating(slotText(card, "RatingInformation"));
 
     return new Product(url, name, price, weight, rating);
   }
@@ -388,16 +388,19 @@ public class SearchFlow {
   }
 
   /**
-   * Pulls a numeric rating out of the card text.
+   * Pulls the numeric rating out of the {@code RatingInformation} slot text.
    *
-   * <p>Accepts optional trailing star glyphs (★, ⭐, *) so both "4.2★" and "4.2*" match.
+   * <p>The slot text looks like {@code 4.5(320)} or {@code 5(23.2k)}: the leading number is the
+   * rating (integer or one decimal place) and the trailing parenthesized value is the rating
+   * count, which is ignored. Optional trailing star glyphs are accepted for leniency. Returns
+   * {@code null} when the slot is missing or carries no leading number.
    */
-  private static String extractRating(String text) {
-    if (text == null) {
+  private static String extractRating(String ratingText) {
+    if (ratingText == null) {
       return null;
     }
     java.util.regex.Matcher m =
-        java.util.regex.Pattern.compile("(\\d\\.\\d)\\s*[*★⭐]").matcher(text);
+        java.util.regex.Pattern.compile("^\\s*(\\d+(?:\\.\\d+)?)\\s*[*★⭐]?").matcher(ratingText);
     return m.find() ? m.group(1) : null;
   }
 
