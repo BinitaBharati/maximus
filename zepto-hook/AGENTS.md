@@ -29,19 +29,20 @@
 - look for the search element identified by:
     - <input class="flex-1 outline-none" autofocus="" aria-autocomplete="both" aria-expanded="false" autocomplete="off" id="_R_dav5ubsnnl3etb_--input" placeholder="Search for over 70,000 products" role="combobox" spellcheck="false" type="text" value="">
     - expect the search query text from the user. 
-    - once user sends the search query text, copy that input text in the search field and return the results.
+    - once user sends the search query text, copy that input text in the search field press enter.
     - the results should be an array of matching products.
+    - each matching product is under an anchor tag with the attribute `data-testid=product-card` and also a very important `href` attribute pointing to the link of the matched product. 
+      Sample : `<a data-testid="product-card" href="/pn/mysore-sandal-bathing-soap/pvid/8779f256-2131-482c-bd15-91646c733952"></a>`
     - all the matching products shown in the page should be returned in the result.
     - vertical scroll bar appears on the page in headful mode. To see entire product list, I use the scroll bars. Do something similar in headless mode.
     - right after the end of the matching product list, you may have a "Few items are out of stock" section and a "More to Explore" section.
-    - products have a description, price, weight, and rating. 
+    - products have a url, description, price, weight, and rating. 
+    - url should be picked from the href attribute value of the product anchor discussed above.
     - weight is like 250g, 500g, 1 kg etc.
     - rating can be `4.2*`, `3.5*` etc.
     - you will see two values for price. Sample html entries given below:
         - `<span class="cx3iWL">₹79</span>` -> Ignore this, as it's not the current price.
         - `<span class="cptQT7">₹63</span>` -> Consider this, as this is the current discounted price.
-  
-
 
 # Tech Stack
 - Use JDK 21.
