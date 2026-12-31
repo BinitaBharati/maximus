@@ -319,7 +319,7 @@ public class SearchFlow {
         skipped++;
         continue;
       }
-      byUrl.put(url, readCard(card));
+      byUrl.put(url, readCard(card, url));
     }
     if (skipped > 0) {
       LOG.debug("Harvest: skipped {} card(s) after the first marker heading.", skipped);
@@ -327,13 +327,15 @@ public class SearchFlow {
   }
 
   /**
-   * Extracts name, price, pack size (weight) and rating from a product card.
+   * Extracts url, name, price, pack size (weight) and rating from a product card.
    *
-   * <p>The name, price and pack size come from slot elements tagged with their {@code
-   * data-slot-id}. The rating is matched leniently from the card text (patterns like
-   * {@code 4.2★} or {@code 4.2}); cards without a rating simply carry {@code null}.
+   * <p>The url is the {@code href} of the {@code data-testid="product-card"} anchor (e.g.
+   * "/pn/mysore-sandal-bathing-soap/pvid/..."), passed in from the harvest loop. The name,
+   * price and pack size come from slot elements tagged with their {@code data-slot-id}. The
+   * rating is matched leniently from the card text (patterns like {@code 4.2★} or {@code 4.2});
+   * cards without a rating simply carry {@code null}.
    */
-  private Product readCard(Locator card) {
+  private Product readCard(Locator card, String url) {
     String name = slotText(card, "ProductName");
     String price = currentPrice(card);
     String weight = slotText(card, "PackSize");
@@ -341,7 +343,7 @@ public class SearchFlow {
     String text = card.innerText();
     String rating = extractRating(text);
 
-    return new Product(name, price, weight, rating);
+    return new Product(url, name, price, weight, rating);
   }
 
   /** Returns the trimmed text of the slot with the given {@code data-slot-id}, or null. */

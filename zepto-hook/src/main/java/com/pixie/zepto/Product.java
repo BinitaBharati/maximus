@@ -9,11 +9,13 @@ import java.util.Map;
 /**
  * One product card from the zepto.com search-results page.
  *
- * <p>Field names follow the spec: description, price, weight (e.g. "250 g", "500 g",
- * "1 kg") and rating (e.g. "4.2*").
+ * <p>Field names follow the spec: url (the {@code href} of the {@code
+ * data-testid="product-card"} anchor, e.g. "/pn/mysore-sandal-bathing-soap/pvid/..."),
+ * description, price, weight (e.g. "250 g", "500 g", "1 kg") and rating (e.g. "4.2*").
  */
 public class Product {
 
+    private String url;
     private String description;
     private String price;
     private String weight;
@@ -22,11 +24,20 @@ public class Product {
     public Product() {
     }
 
-    public Product(String description, String price, String weight, String rating) {
+    public Product(String url, String description, String price, String weight, String rating) {
+        this.url = url;
         this.description = description;
         this.price = price;
         this.weight = weight;
         this.rating = rating;
+    }
+
+    public String getUrl() {
+        return url;
+    }
+
+    public void setUrl(String url) {
+        this.url = url;
     }
 
     public String getDescription() {
@@ -64,6 +75,7 @@ public class Product {
     /** Stable insertion-ordered view used for JSON serialization. */
     Map<String, Object> toJsonMap() {
         Map<String, Object> map = new LinkedHashMap<>();
+        map.put("url", url);
         map.put("description", description);
         map.put("price", price);
         map.put("weight", weight);
@@ -74,7 +86,7 @@ public class Product {
     /** Convenience for tests/debugging. */
     @Override
     public String toString() {
-        return "Product{description='" + description + "', price='" + price
+        return "Product{url='" + url + "', description='" + description + "', price='" + price
                 + "', weight='" + weight + "', rating='" + rating + "'}";
     }
 

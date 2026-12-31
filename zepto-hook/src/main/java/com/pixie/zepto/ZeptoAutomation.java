@@ -412,6 +412,7 @@ public final class ZeptoAutomation implements AutoCloseable {
             for (int i = 0; i < products.size(); i++) {
                 Product p = products.get(i);
                 json.append("  {\n");
+                json.append("    \"url\": \"").append(escape(p.getUrl())).append("\",\n");
                 json.append("    \"description\": \"").append(escape(p.getDescription())).append("\",\n");
                 json.append("    \"price\": \"").append(escape(p.getPrice())).append("\",\n");
                 json.append("    \"weight\": \"").append(escape(p.getWeight())).append("\",\n");
