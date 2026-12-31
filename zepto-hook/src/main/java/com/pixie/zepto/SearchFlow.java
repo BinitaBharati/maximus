@@ -219,6 +219,12 @@ public class SearchFlow {
     }
 
     List<Product> results = new ArrayList<>(byUrl.values());
+    // Assign the application-related ids (1, 2, 3, ...) in final output order, after
+    // de-duplication and boundary filtering have settled the list.
+    int id = 1;
+    for (Product p : results) {
+      p.setId(id++);
+    }
     LOG.info("Search \"{}\" yielded {} products{}.",
         query, results.size(), hitMarker ? " (marker sections excluded)" : "");
     // Capture the finished search page so the marker-section DOM can be inspected

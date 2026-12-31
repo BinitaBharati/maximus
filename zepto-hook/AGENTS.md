@@ -36,7 +36,8 @@
     - all the matching products shown in the page should be returned in the result.
     - vertical scroll bar appears on the page in headful mode. To see entire product list, I use the scroll bars. Do something similar in headless mode.
     - right after the end of the matching product list, you may have a "Few items are out of stock" section and a "More to Explore" section.
-    - products have a url, description, price, weight, and rating. 
+    - products have an id, url, description, price, weight, and rating. 
+    - id should be a simple application related unique number, it can be simple numbers like 1,2,3 etc
     - url should be picked from the href attribute value of the product anchor discussed above.
     - weight is like 250g, 500g, 1 kg etc.
     - rating can be `4.2*`, `3.5*` etc.
