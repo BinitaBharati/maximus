@@ -58,9 +58,20 @@ public class LoginFlow {
     }
 
     /**
-     * Runs the login flow. Assumes {@code app.open(BASE_URL)} has already been called.
+     * Runs the login flow, prompting for the phone number interactively.
      */
     public Result login() {
+        return login(null);
+    }
+
+    /**
+     * Runs the login flow. Assumes {@code app.open(BASE_URL)} has already been called.
+     *
+     * @param mobileNumber the 10-digit mobile number to log in with, or
+     *                     {@code null} to ask for it interactively via
+     *                     {@link Prompts#readPhone()}
+     */
+    public Result login(String mobileNumber) {
         Page page = app.page();
         try {
             // 1. Open the login dialog / page.
@@ -80,7 +91,7 @@ public class LoginFlow {
             selectCountryIndia(page);
 
             // 3. Phone number.
-            String phone = prompts.readPhone();
+            String phone = mobileNumber != null ? mobileNumber : prompts.readPhone();
             Locator phoneInput = ZeptoAutomation.firstVisible(page,
                     "input[placeholder=\"Enter Phone Number\"]",
                     "input[placeholder*=\"Phone Number\" i]",

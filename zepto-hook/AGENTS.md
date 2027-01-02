@@ -97,6 +97,7 @@
     - `Delivery Fee`
     - `Handling Fee`
     - `To Pay`
+- All the above methods should be exposed in a common class. Later this class will be used to expose tools to LLM.
 
 # Tech Stack
 - Use JDK 21.

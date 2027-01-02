@@ -11,6 +11,7 @@
   <url>http://maven.apache.org</url>
   <modules>
     <module>zepto-hook</module>
+    <module>amazon-now-hook</module>
   </modules>
 
   <properties>

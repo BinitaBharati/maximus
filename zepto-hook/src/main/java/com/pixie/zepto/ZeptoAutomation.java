@@ -10,6 +10,7 @@ import com.microsoft.playwright.PlaywrightException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -466,10 +467,12 @@ public final class ZeptoAutomation implements AutoCloseable {
     }
 
     /**
-     * Main entry point — launches a headless browser, navigates to Zepto, logs in if needed
-     * and sets the location, then runs the search / add-to-cart / checkout loop: ask for a
-     * search query, show the results, offer to add a product to the cart, and either show
-     * the bill summary or repeat with another search.
+     * Main entry point — drives the {@link ZeptoTools} facade: logs in (or
+     * reuses a saved session) and sets the location, then runs the search /
+     * add-to-cart / checkout loop: ask for a search query, show the results,
+     * offer to add a product to the cart, and either show the bill summary or
+     * repeat with another search. All four spec'd capabilities are exercised
+     * through the facade's tool methods; only the stdin prompting stays here.
      */
     public static void main(String[] args) {
         // Also accept the debug flag as a program argument, so that even
@@ -480,79 +483,27 @@ public final class ZeptoAutomation implements AutoCloseable {
                 DEBUG = true;
             }
         }
-        try (ZeptoAutomation app = new ZeptoAutomation()) {
-            app.open(HOME_URL);
-            Page page = app.page();
+        try (ZeptoTools tools = new ZeptoTools()) {
+            Prompts prompts = tools.prompts();
+            ZeptoAutomation app = tools.automation();
 
-            // --- Wait for the WAF challenge to resolve / real page to appear ---
-            System.out.println("Opening Zepto...");
-            if (!app.waitForRealPage(60_000)) {
-                System.err.println("Could not get past the WAF challenge after 60 seconds.");
-                app.dumpDiagnostics("waf-timeout");
+            // --- Step 1: login via the facade. It opens the browser, waits out
+            // the WAF challenge, reuses a still-valid saved session or runs the
+            // phone + OTP login (OTP prompted interactively), persists the
+            // session, and sets the delivery location. ---
+            String loginResult = tools.login(null);
+            if (!"OK".equals(loginResult)) {
+                System.err.println(loginResult);
                 System.exit(1);
-            }
-            System.out.println("Reached the real Zepto page.");
-
-            Prompts prompts = new Prompts();
-            LoginFlow loginFlow = new LoginFlow(app, prompts);
-
-            // --- Login ---
-            if (app.hasSavedSession()) {
-                System.out.println("Found saved session — verifying login status...");
-                // Re-navigate instead of reload(): reload() throws on HTTP error
-                // statuses (e.g. a WAF block page), while navigate() retries
-                // through them and waits for the real page itself.
-                if (!app.navigate(HOME_URL, 3)) {
-                    System.err.println("FAILED. Could not reopen the Zepto homepage with the saved session.");
-                    System.exit(1);
-                }
-                var result = loginFlow.checkLogin();
-                if (!result.success) {
-                    System.out.println("Saved session expired (" + result.reason + ") — logging in...");
-                    var loginResult = loginFlow.login();
-                    if (!loginResult.success) {
-                        System.err.println("Login failed: " + loginResult.reason);
-                        System.exit(1);
-                    }
-                    app.saveSession();
-                } else {
-                    System.out.println("Session is still valid.");
-                }
-            } else {
-                System.out.println("No saved session — logging in...");
-                var loginResult = loginFlow.login();
-                if (!loginResult.success) {
-                    System.err.println("Login failed: " + loginResult.reason);
-                    System.exit(1);
-                }
-                app.saveSession();
             }
             System.out.println("Login verified.");
 
-            // --- Location ---
-            if (!loginFlow.setLocation()) {
-                // Prominent warning on stderr so it stands out in the console
-                // output without polluting the stdout JSON results.
-                System.err.println();
-                System.err.println("################################################################");
-                System.err.println("# WARNING: LOCATION COULD NOT BE ENABLED!                       ");
-                System.err.println("#                                                                ");
-                System.err.println("# The delivery location was not applied — search results and     ");
-                System.err.println("# prices may reflect a different/default area. See the logs and  ");
-                System.err.println("# the 'location-*' diagnostic dumps above for details.          ");
-                System.err.println("################################################################");
-                System.err.println();
-            }
-
             // --- Steps 2-7: search, add to cart, then check out or browse more ---
-            SearchFlow searchFlow = new SearchFlow(page);
-            CartFlow cartFlow = new CartFlow(page);
-
             while (true) {
                 // Step 2: ask the user for the product to search for.
                 String query = prompts.readSearchQuery();
                 System.out.println("Searching for \"" + query + "\"...");
-                List<Product> products = searchFlow.search(query);
+                List<Product> products = tools.searchProducts(query);
 
                 if (products.isEmpty()) {
                     System.err.println("Search returned no products; ask for a new query.");
@@ -590,7 +541,7 @@ public final class ZeptoAutomation implements AutoCloseable {
                     int quantity = prompts.readQuantity();
 
                     // Step 6: add the product to the cart ("OK" / "FAILED. <reason>").
-                    System.out.println(cartFlow.addProduct(productUrl, quantity));
+                    System.out.println(tools.addToCart(productUrl, quantity));
                 }
 
                 // Step 7: check out, or go back and search for something else.
@@ -606,12 +557,7 @@ public final class ZeptoAutomation implements AutoCloseable {
             }
 
             // --- Bill summary for everything in the cart ---
-            String cartResult = cartFlow.openCart();
-            if (!"OK".equals(cartResult)) {
-                System.err.println(cartResult);
-                System.exit(1);
-            }
-            var summary = cartFlow.readBillSummary();
+            Map<String, String> summary = tools.getBillSummary();
             if (summary.isEmpty()) {
                 System.err.println("FAILED. Could not read the Bill Summary from the cart.");
                 System.exit(1);
