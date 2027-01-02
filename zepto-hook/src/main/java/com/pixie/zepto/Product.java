@@ -1,11 +1,5 @@
 package com.pixie.zepto;
 
-import java.math.BigDecimal;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-
 /**
  * One product card from the zepto.com search-results page.
  *
@@ -82,47 +76,10 @@ public class Product {
         this.rating = rating;
     }
 
-    /** Stable insertion-ordered view used for JSON serialization. */
-    Map<String, Object> toJsonMap() {
-        Map<String, Object> map = new LinkedHashMap<>();
-        map.put("id", id);
-        map.put("url", url);
-        map.put("description", description);
-        map.put("price", price);
-        map.put("weight", weight);
-        map.put("rating", rating);
-        return map;
-    }
-
-    /** Convenience for tests/debugging. */
+    /** Convenience for debugging. */
     @Override
     public String toString() {
         return "Product{id=" + id + ", url='" + url + "', description='" + description + "', price='" + price
                 + "', weight='" + weight + "', rating='" + rating + "'}";
-    }
-
-    /** Parses price strings such as "₹134", "Rs. 134.50" or "134" into a BigDecimal. */
-    static BigDecimal parsePrice(String raw) {
-        if (raw == null) {
-            return null;
-        }
-        String cleaned = raw.replaceAll("[^0-9.]", "");
-        if (cleaned.isEmpty()) {
-            return null;
-        }
-        try {
-            return new BigDecimal(cleaned);
-        } catch (NumberFormatException e) {
-            return null;
-        }
-    }
-
-    /** Convenience list builder used by the parser. */
-    static List<Map<String, Object>> toMaps(List<Product> products) {
-        List<Map<String, Object>> out = new ArrayList<>();
-        for (Product p : products) {
-            out.add(p.toJsonMap());
-        }
-        return out;
     }
 }
